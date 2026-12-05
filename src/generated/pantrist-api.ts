@@ -1724,6 +1724,8 @@ export interface components {
             searchString?: string;
             /** @description Only public recipes */
             shouldBePublic?: boolean;
+            /** @description Only the caller's own recipes and those of everyone they share a list with, public or private; public recipes of anyone else are left out. Narrows the visibility rule, never widens it. Without an account it matches nothing. */
+            householdOnly?: boolean;
             /**
              * @example en-US
              * @enum {string}

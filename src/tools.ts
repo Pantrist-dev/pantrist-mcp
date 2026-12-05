@@ -1383,7 +1383,7 @@ export function registerTools(server: McpServer): void {
   // --- recipes -------------------------------------------------------------
   server.tool(
     'search_recipes',
-    'Search recipes by free-text and optional category filters. By default this covers the user\'s own recipes, recipes shared through their lists AND public recipes of other users; pass `ownOnly: true` to see only recipes the user authored — use that before creating one, to tell whether it is already theirs. Read-only and paginated — returns an array of up to 10 `RecipeDto`s per page; a page with fewer than 10 is the last one. To check many source links for duplicates at once use `find_recipes_by_link`; to fetch a single recipe by uuid use `get_recipe`.',
+    'Search recipes by free-text and optional category filters. `scope` decides whose recipes: "all" (default) covers the user\'s own recipes, those of everyone they share a list with AND public recipes of other users; "household" only the user\'s own and those of the people they share a list with, private ones included, without anyone else\'s public recipes — use it for "our recipes" / "recipes from my shared lists"; "own" only recipes the user authored — use that before creating one, to tell whether it is already theirs. Read-only and paginated — returns an array of up to 10 `RecipeDto`s per page; a page with fewer than 10 is the last one. To check many source links for duplicates at once use `find_recipes_by_link`; to fetch a single recipe by uuid use `get_recipe`.',
     {
       searchString: z
         .string()
@@ -1397,10 +1397,16 @@ export function registerTools(server: McpServer): void {
         .describe(
           'Optional category filter — multiple categories are OR-combined. Values must come from the recipe-categories enum (e.g. "Breakfast", "Vegetarian", "LowCarb").',
         ),
+      scope: z
+        .enum(['all', 'household', 'own'])
+        .optional()
+        .describe(
+          'Whose recipes: "all" (own, shared through lists, and public ones of others), "household" (own and those of everyone the user shares a list with, public or private) or "own" (authored by the user). Defaults to "all".',
+        ),
       ownOnly: z
         .boolean()
         .optional()
-        .describe('Only recipes the signed-in user authored. Defaults to false.'),
+        .describe('Deprecated: same as `scope: "own"`.'),
       currentPage: z
         .number()
         .int()
@@ -1410,19 +1416,27 @@ export function registerTools(server: McpServer): void {
           '1-based page index; 10 recipes per page. Defaults to 1.',
         ),
     },
-    async ({ searchString, categories, ownOnly, currentPage }) => {
+    async ({ searchString, categories, scope, ownOnly, currentPage }) => {
+      if (ownOnly && scope && scope !== 'own') {
+        throw new Error(`\`ownOnly: true\` contradicts \`scope: "${scope}"\`; pass \`scope\` alone.`);
+      }
+      const effectiveScope = scope ?? (ownOnly ? 'own' : 'all');
       let authorUuid: string | undefined;
-      if (ownOnly) {
+      let householdOnly: true | undefined;
+      if (effectiveScope !== 'all') {
+        // Without an account both would answer the public catalogue or
+        // nothing, which reads like "no recipes of yours" — say why instead.
         const user = await currentUser();
         if (!user) throw new Error('No Pantrist account is linked to this connection.');
-        authorUuid = user.uid;
+        if (effectiveScope === 'own') authorUuid = user.uid;
+        else householdOnly = true;
       }
       return text(
         unwrap(
           // The legacy `/recipe/filter` answers a growing window (page N
           // returns rows 1..N*10); this one returns page N alone.
           await client().POST('/recipe/filter/paginated', {
-            body: { searchString, categories, currentPage, authorUuid },
+            body: { searchString, categories, currentPage, authorUuid, householdOnly },
           }),
         ),
       );
