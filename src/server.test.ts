@@ -986,6 +986,39 @@ test('search_recipes with ownOnly filters by the signed-in author', async () => 
   assert.deepEqual(JSON.parse(received[1].body), { searchString: 'Dal', authorUuid: 'u1' });
 });
 
+test('search_recipes with scope own filters by the signed-in author', async () => {
+  received.length = 0;
+  await callTool('search_recipes', { searchString: 'Dal', scope: 'own' });
+
+  assert.deepEqual(routes(), ['GET /user-management/me', 'POST /recipe/filter/paginated']);
+  assert.deepEqual(JSON.parse(received[1].body), { searchString: 'Dal', authorUuid: 'u1' });
+});
+
+test('search_recipes with scope household asks for own and shared recipes only', async () => {
+  received.length = 0;
+  await callTool('search_recipes', { searchString: 'Dal', scope: 'household' });
+
+  assert.deepEqual(routes(), ['GET /user-management/me', 'POST /recipe/filter/paginated']);
+  assert.deepEqual(JSON.parse(received[1].body), { searchString: 'Dal', householdOnly: true });
+});
+
+test('search_recipes without a scope searches everything visible', async () => {
+  received.length = 0;
+  await callTool('search_recipes', { searchString: 'Dal' });
+
+  assert.deepEqual(routes(), ['POST /recipe/filter/paginated']);
+  assert.deepEqual(JSON.parse(received[0].body), { searchString: 'Dal' });
+});
+
+test('search_recipes refuses ownOnly next to another scope', async () => {
+  received.length = 0;
+  await assert.rejects(
+    callTool('search_recipes', { ownOnly: true, scope: 'household' }),
+    /contradicts/,
+  );
+  assert.deepEqual(routes(), []);
+});
+
 test('list_recipes_in_collection returns uuid, name and links per recipe', async () => {
   received.length = 0;
   const result = await callTool('list_recipes_in_collection', { collectionId: 'c1' });

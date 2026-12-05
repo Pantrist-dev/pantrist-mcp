@@ -6027,6 +6027,10 @@
             "type": "boolean",
             "description": "Only public recipes"
           },
+          "householdOnly": {
+            "type": "boolean",
+            "description": "Only the caller's own recipes and those of everyone they share a list with, public or private; public recipes of anyone else are left out. Narrows the visibility rule, never widens it. Without an account it matches nothing."
+          },
           "language": {
             "type": "string",
             "enum": [
