@@ -29,6 +29,8 @@ export interface PantryItemChanges {
   minimumAmount?: number;
   minimumAmountMode?: ArticleDto['minimumAmountMode'];
   manageMinimumAmount?: boolean;
+  /** Storage location (pantry uuid) all of the item's stock moves to. */
+  pantryUuid?: string;
 }
 
 /**
@@ -42,8 +44,13 @@ export function applyPantryItemChanges(
   current: ArticleDto,
   changes: PantryItemChanges,
 ): ArticleDto {
-  const { bestBefore, minimumAmount, manageMinimumAmount, ...metadata } =
-    changes;
+  const {
+    bestBefore,
+    minimumAmount,
+    manageMinimumAmount,
+    pantryUuid,
+    ...metadata
+  } = changes;
   const merged: ArticleDto = { ...current };
   for (const [key, value] of Object.entries(metadata)) {
     if (value !== undefined) Object.assign(merged, { [key]: value });
@@ -58,8 +65,19 @@ export function applyPantryItemChanges(
     merged.manageMinimumAmount = manageMinimumAmount;
   }
 
-  if (bestBefore !== undefined) {
+  if (pantryUuid !== undefined) {
     const batches = current.pantrySettings.articleList;
+    merged.pantrySettings = {
+      ...current.pantrySettings,
+      articleList: (batches.length > 0
+        ? batches
+        : [{ pantryUuid, count: current.amount }]
+      ).map((batch) => ({ ...batch, pantryUuid })),
+    };
+  }
+
+  if (bestBefore !== undefined) {
+    const batches = merged.pantrySettings.articleList;
     const articleList = (
       batches.length > 0
         ? batches
@@ -72,7 +90,7 @@ export function applyPantryItemChanges(
         ? rest
         : { ...rest, bestBefore, calculatedBestBeforeDate: false };
     });
-    const { earliestBestBefore: _old, ...settings } = current.pantrySettings;
+    const { earliestBestBefore: _old, ...settings } = merged.pantrySettings;
     merged.pantrySettings = {
       ...settings,
       articleList,
@@ -861,6 +879,91 @@ const listIdArg = {
     ),
 };
 
+type PantryLocationDto = components['schemas']['PantryLocationDto'];
+
+/** The built-in storage location every list has ("General" in English). */
+const BUILT_IN_LOCATION = '1';
+
+/** One storage location as `list_storage_locations` shows it. */
+export interface StorageLocation {
+  id: string;
+  name: string;
+  /** "Fridge > Door" for a location inside another one. */
+  path: string;
+  parentId?: string;
+}
+
+/**
+ * The list's storage locations with readable names. Built-in ones are stored
+ * as a translation key; the app shows "General" for the only one there is.
+ * New items go to "1" unless a location is chosen.
+ */
+export function describeStorageLocations(
+  locations: PantryLocationDto[],
+): StorageLocation[] {
+  const nameOf = (location: PantryLocationDto) =>
+    typeof location.name === 'string'
+      ? location.name
+      : location.uuid === BUILT_IN_LOCATION
+        ? 'General'
+        : location.name.translationKey;
+  const byId = new Map(locations.map((location) => [location.uuid, location]));
+  if (!byId.has(BUILT_IN_LOCATION)) {
+    byId.set(BUILT_IN_LOCATION, {
+      uuid: BUILT_IN_LOCATION,
+      name: { translationKey: 'pantry.default' },
+      isFavourite: false,
+    } as PantryLocationDto);
+  }
+  const pathOf = (location: PantryLocationDto): string => {
+    const parts: string[] = [];
+    const seen = new Set<string>();
+    let current: PantryLocationDto | undefined = location;
+    while (current && !seen.has(current.uuid)) {
+      seen.add(current.uuid);
+      parts.unshift(nameOf(current));
+      current = current.parentLocationId
+        ? byId.get(current.parentLocationId)
+        : undefined;
+    }
+    return parts.join(' > ');
+  };
+  return [...byId.values()].map((location) => ({
+    id: location.uuid,
+    name: nameOf(location),
+    path: pathOf(location),
+    ...(location.parentLocationId ? { parentId: location.parentLocationId } : {}),
+  }));
+}
+
+async function fetchStorageLocations(listId: string): Promise<StorageLocation[]> {
+  const locations = unwrap(
+    await client().GET('/list/{listId}/pantries', {
+      params: { path: { listId } },
+    }),
+  );
+  return describeStorageLocations(locations);
+}
+
+/** Reject an id the list does not have before anything is written. */
+async function assertStorageLocation(
+  listId: string,
+  storageLocationId: string,
+): Promise<void> {
+  const locations = await fetchStorageLocations(listId);
+  if (!locations.some((location) => location.id === storageLocationId)) {
+    throw new Error(
+      `Unknown storage location "${storageLocationId}" for this list. Call \`list_storage_locations\` for the ids.`,
+    );
+  }
+}
+
+const storageLocationIdArg = z
+  .string()
+  .describe(
+    'Storage location id (`id` from `list_storage_locations` for the same list), e.g. the freezer or the cellar. Never put the location into the item name.',
+  );
+
 /**
  * Curated tool set mapped onto the real Pantrist REST routes via the typed
  * `openapi-fetch` client. Deliberately a focused subset — not every endpoint —
@@ -1006,8 +1109,15 @@ export function registerTools(server: McpServer): void {
 
   // --- pantry --------------------------------------------------------------
   server.tool(
+    'list_storage_locations',
+    'List the storage locations (fridge, freezer, cellar, …) of the pantry on the list `listId`. Read-only. Returns an array of `{ id, name, path, parentId? }`; `path` names a location inside another one as "Fridge > Door". New items go to the location with id `1` when no location is given. Pass an `id` as `storageLocationId` to `add_pantry_item` or `update_pantry_item`. A pantry item\'s locations are `pantrySettings.articleList[].pantryUuid` in `list_pantry_items`.',
+    { ...listIdArg },
+    async ({ listId }) => text(await fetchStorageLocations(resolveListId(listId))),
+  );
+
+  server.tool(
     'list_pantry_items',
-    'List all items currently stocked in the pantry for `listId`. Read-only. Returns an array of `ArticleDto` objects (`uuid`, `name`, `amount` = current stock, `unitId`, `pantrySettings.earliestBestBefore` for expiry tracking, `minimumAmount` (in packages, or in content of `unitId` when `minimumAmountMode` is `content`, e.g. 3 rolls out of packs of 8 with `contentVolume` 8), `pantrySettings.savedForRecipe` = stock already reserved for recipes (see `list_recipe_reservations`), …); empty array if the pantry is empty. For shopping items use `list_shopping_items`; for stock changes on an existing item use `reduce_pantry_amount`; for metadata changes use `update_pantry_item`.',
+    'List all items currently stocked in the pantry for `listId`. Read-only. Returns an array of `ArticleDto` objects (`uuid`, `name`, `amount` = current stock, `unitId`, `pantrySettings.earliestBestBefore` for expiry tracking, `minimumAmount` (in packages, or in content of `unitId` when `minimumAmountMode` is `content`, e.g. 3 rolls out of packs of 8 with `contentVolume` 8), `pantrySettings.savedForRecipe` = stock already reserved for recipes (see `list_recipe_reservations`), `pantrySettings.articleList[].pantryUuid` = the storage location of each stock batch (names from `list_storage_locations`), …); empty array if the pantry is empty. For shopping items use `list_shopping_items`; for stock changes on an existing item use `reduce_pantry_amount`; for metadata changes use `update_pantry_item`.',
     { ...listIdArg },
     async ({ listId }) =>
       text(
@@ -1021,7 +1131,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'add_pantry_item',
-    'Add a new item to the pantry by name. The API matches `name` against the user\'s article catalog: an existing article is reused (its category, unit, price history preserved); a new article is created on first use. Returns the resulting `ArticleDto`. Use `reduce_pantry_amount` to change stock on an item already in the pantry; use `update_pantry_item` to rename or change unit / category; use `add_shopping_item` to put it on the shopping list instead.',
+    'Add a new item to the pantry by name. The API matches `name` against the user\'s article catalog: an existing article is reused (its category, unit, price history preserved); a new article is created on first use. Without `storageLocationId` it goes to the location with id `1` (see `list_storage_locations`). Returns the resulting `ArticleDto`. Use `reduce_pantry_amount` to change stock on an item already in the pantry; use `update_pantry_item` to rename or change unit / category / storage location; use `add_shopping_item` to put it on the shopping list instead.',
     {
       name: z
         .string()
@@ -1040,17 +1150,26 @@ export function registerTools(server: McpServer): void {
         .describe(
           'Unit id, e.g. "pieces", "g", "ml", "l". Defaults to "pieces" if omitted (server-applied). Discover supported ids by inspecting any existing pantry item\'s `unitId`.',
         ),
+      storageLocationId: storageLocationIdArg
+        .optional()
+        .describe(
+          'Storage location to put the item in: an `id` from `list_storage_locations` for the same list. Omit for the location with id `1`. An unknown id is rejected and nothing is added.',
+        ),
       ...listIdArg,
     },
-    async ({ name, amount, unitId, listId }) => {
+    async ({ name, amount, unitId, storageLocationId, listId }) => {
       // `amount`/`unitId` carry server-side defaults (1 / "pieces"); send
       // them only when set so the API applies its defaults instead of
       // taking a literal undefined through the wire.
-      const body: { name: string; amount?: number; unitId?: string } = {
-        name,
-      };
+      const body: {
+        name: string;
+        amount?: number;
+        unitId?: string;
+        pantryUuid?: string;
+      } = { name };
       if (amount !== undefined) body.amount = amount;
       if (unitId !== undefined) body.unitId = unitId;
+      if (storageLocationId !== undefined) body.pantryUuid = storageLocationId;
       return text(
         unwrap(
           await client().POST('/list/{listId}/pantryList/add-by-name', {
@@ -1103,7 +1222,7 @@ export function registerTools(server: McpServer): void {
 
   server.tool(
     'update_pantry_item',
-    'Update an existing pantry item\'s metadata (rename, change unit, category, brand, notes, best-before date, minimum amount). Internally fetches the current `ArticleDto` and PUTs back a merged copy — only the fields you pass change; everything else (current stock, price history, image URLs, autoRestock config) round-trips unchanged. Two API calls per invocation. Returns the updated `ArticleDto`. Use `reduce_pantry_amount` for stock changes — this tool only touches metadata.',
+    'Update an existing pantry item\'s metadata (rename, change unit, category, brand, notes, best-before date, minimum amount, storage location). Internally fetches the current `ArticleDto` and PUTs back a merged copy — only the fields you pass change; everything else (current stock, price history, image URLs, autoRestock config) round-trips unchanged. Two API calls per invocation. Returns the updated `ArticleDto`. Use `reduce_pantry_amount` for stock changes — this tool only touches metadata.',
     {
       itemId: z
         .string()
@@ -1164,19 +1283,34 @@ export function registerTools(server: McpServer): void {
         .describe(
           'Whether low-stock tracking is on for this item. Omit to keep current (or to have `minimumAmount` switch it on).',
         ),
+      storageLocationId: storageLocationIdArg
+        .optional()
+        .describe(
+          'Move all of the item\'s stock to this storage location: an `id` from `list_storage_locations` for the same list. Every stock batch moves, best-before dates stay. Omit to keep the current location(s). An unknown id is rejected and nothing changes.',
+        ),
       ...listIdArg,
     },
-    async ({ itemId, listId, ...changes }) => {
+    async ({ itemId, listId, storageLocationId, ...changes }) => {
       // PUT /pantryList/{itemId} is a FULL upsert — it replaces the row.
       // Fetch the current article first so the caller only has to send the
       // fields they want to change; everything else round-trips unchanged.
       const resolvedListId = resolveListId(listId);
+      // The PUT takes any uuid, and stock in a location the list lacks shows
+      // nowhere in the app.
+      if (storageLocationId !== undefined) {
+        await assertStorageLocation(resolvedListId, storageLocationId);
+      }
       const current = unwrap(
         await client().GET('/list/{listId}/pantryList/{itemId}', {
           params: { path: { listId: resolvedListId, itemId } },
         }),
       );
-      const merged = applyPantryItemChanges(current, changes);
+      const merged = applyPantryItemChanges(current, {
+        ...changes,
+        ...(storageLocationId !== undefined
+          ? { pantryUuid: storageLocationId }
+          : {}),
+      });
       return text(
         unwrap(
           await client().PUT('/list/{listId}/pantryList/{itemId}', {

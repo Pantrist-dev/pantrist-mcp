@@ -88,6 +88,30 @@ function respond(method?: string, url?: string, body?: string): unknown {
     return [{ uid: 'coop', name: 'Coop', geofenceLat: 47.01, iconId: 'store' }];
   }
   if (url === '/user-management/me') return { uid: 'u1', email: 'a@b.c' };
+  if (method === 'GET' && url === '/list/L9/pantries') {
+    return [
+      { uuid: '1', name: { translationKey: 'pantry.default' }, isFavourite: false },
+      { uuid: 'fridge', name: 'Kühlschrank', isFavourite: true, icon: 'snow' },
+      { uuid: 'door', name: 'Tür', isFavourite: false, parentLocationId: 'fridge' },
+      { uuid: 'cellar', name: 'Keller', isFavourite: false },
+    ];
+  }
+  if (method === 'GET' && url === '/list/L9/pantryList/I42') {
+    return {
+      uuid: 'I42',
+      name: 'Joghurt',
+      amount: 3,
+      pantrySettings: {
+        articleList: [
+          { pantryUuid: '1', count: 2, bestBefore: '2026-12-01' },
+          { pantryUuid: 'fridge', count: 1 },
+        ],
+      },
+    };
+  }
+  if (method === 'PUT' && url === '/list/L9/pantryList/I42') {
+    return JSON.parse(body ?? '{}');
+  }
   if (url?.startsWith('/recipe-collection/with-connected-recipe/')) {
     return [
       { uuid: 'c1', name: 'Abendessen', shareInList: false, hasRecipe: true },
@@ -298,6 +322,7 @@ const {
   clearParseCache,
   applyPantryItemChanges,
   applyRecipeChanges,
+  describeStorageLocations,
   groupReservations,
   recipeIdForName,
 } = await import('./tools.js');
@@ -425,6 +450,114 @@ test('update_pantry_item merge: minimumAmountMode is passed through', () => {
 
   assert.equal(merged.minimumAmount, 20);
   assert.equal(merged.minimumAmountMode, 'content');
+});
+
+test('update_pantry_item merge: a storage location moves every batch, dates kept', () => {
+  const merged = applyPantryItemChanges(article, { pantryUuid: 'cellar' });
+
+  assert.deepEqual(
+    merged.pantrySettings.articleList.map((b) => [b.pantryUuid, b.count, b.bestBefore]),
+    [
+      ['cellar', 2, '2026-12-01'],
+      ['cellar', 1, '2027-01-15'],
+    ],
+  );
+  assert.equal(article.pantrySettings.articleList[0].pantryUuid, '1');
+});
+
+test('update_pantry_item merge: location and best-before together', () => {
+  const merged = applyPantryItemChanges(article, {
+    pantryUuid: 'cellar',
+    bestBefore: '2027-03-01',
+  });
+
+  assert.deepEqual(
+    merged.pantrySettings.articleList.map((b) => [b.pantryUuid, b.bestBefore]),
+    [
+      ['cellar', '2027-03-01'],
+      ['cellar', '2027-03-01'],
+    ],
+  );
+  assert.equal(merged.pantrySettings.earliestBestBefore, '2027-03-01');
+});
+
+test('describeStorageLocations names the built-in location and nests paths', () => {
+  assert.deepEqual(
+    describeStorageLocations([
+      { uuid: 'fridge', name: 'Fridge', isFavourite: false },
+      { uuid: 'door', name: 'Door', isFavourite: false, parentLocationId: 'fridge' },
+    ]),
+    [
+      { id: 'fridge', name: 'Fridge', path: 'Fridge' },
+      { id: 'door', name: 'Door', path: 'Fridge > Door', parentId: 'fridge' },
+      { id: '1', name: 'General', path: 'General' },
+    ],
+  );
+});
+
+test('list_storage_locations lists the locations by name', async () => {
+  received.length = 0;
+  const result = await callTool('list_storage_locations', { listId: 'L9' });
+
+  assert.deepEqual(JSON.parse(result.content[0].text), [
+    { id: '1', name: 'General', path: 'General' },
+    { id: 'fridge', name: 'Kühlschrank', path: 'Kühlschrank' },
+    { id: 'door', name: 'Tür', path: 'Kühlschrank > Tür', parentId: 'fridge' },
+    { id: 'cellar', name: 'Keller', path: 'Keller' },
+  ]);
+});
+
+test('add_pantry_item sends the storage location along', async () => {
+  received.length = 0;
+  await callTool('add_pantry_item', {
+    listId: 'L9',
+    name: 'Erbsen',
+    storageLocationId: 'cellar',
+  });
+
+  assert.equal(received[0].url, '/list/L9/pantryList/add-by-name');
+  assert.deepEqual(JSON.parse(received[0].body), {
+    name: 'Erbsen',
+    pantryUuid: 'cellar',
+  });
+});
+
+test('add_pantry_item without a location leaves it to the list default', async () => {
+  received.length = 0;
+  await callTool('add_pantry_item', { listId: 'L9', name: 'Erbsen' });
+
+  assert.deepEqual(JSON.parse(received[0].body), { name: 'Erbsen' });
+});
+
+test('update_pantry_item moves the stock to a known location', async () => {
+  received.length = 0;
+  await callTool('update_pantry_item', {
+    listId: 'L9',
+    itemId: 'I42',
+    storageLocationId: 'door',
+  });
+
+  const put = received.find((r) => r.method === 'PUT');
+  assert.ok(put);
+  assert.deepEqual(
+    JSON.parse(put.body).pantrySettings.articleList.map(
+      (b: { pantryUuid: string }) => b.pantryUuid,
+    ),
+    ['door', 'door'],
+  );
+});
+
+test('update_pantry_item rejects an unknown location and writes nothing', async () => {
+  received.length = 0;
+  await assert.rejects(
+    callTool('update_pantry_item', {
+      listId: 'L9',
+      itemId: 'I42',
+      storageLocationId: 'garage',
+    }),
+    /Unknown storage location "garage"/,
+  );
+  assert.equal(received.filter((r) => r.method === 'PUT').length, 0);
 });
 
 test('update_pantry_item merge: omitted fields round-trip unchanged', () => {

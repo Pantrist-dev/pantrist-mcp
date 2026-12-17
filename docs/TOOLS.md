@@ -1,6 +1,6 @@
 # Tool reference
 
-21 curated tools. Most accept an optional `listId`; if omitted it falls back to
+22 curated tools. Most accept an optional `listId`; if omitted it falls back to
 `PANTRIST_LIST_ID` **in stdio mode only** (HTTP mode requires it explicitly —
 call `list_lists` to discover ids). All map to public REST endpoints except
 `whoami`, whose route the API tags app-specific.
@@ -15,9 +15,10 @@ call `list_lists` to discover ids). All map to public REST endpoints except
 | `check_shopping_item` | `itemId`, `listId?` | `POST …/shoppingList/{itemId}/check` | Marks done / removes / moves to pantry per list settings. |
 | `delete_shopping_item` | `itemId`, `listId?` | `DELETE …/shoppingList/{itemId}` | Returns a confirmation string (204 upstream). |
 | `list_pantry_items` | `listId?` | `GET /list/{listId}/pantryList` | Full item objects. |
-| `add_pantry_item` | `name`, `amount?`, `unitId?`, `listId?` | `POST …/pantryList/add-by-name` | `amount`/`unitId` omitted ⇒ API defaults (1 / `pieces`). |
+| `list_storage_locations` | `listId?` | `GET /list/{listId}/pantries` | `{ id, name, path, parentId? }` per location. The built-in location `1` is named "General" unless renamed; `path` is "Fridge > Door" for a nested one. |
+| `add_pantry_item` | `name`, `amount?`, `unitId?`, `storageLocationId?`, `listId?` | `POST …/pantryList/add-by-name` | `amount`/`unitId` omitted ⇒ API defaults (1 / `pieces`). `storageLocationId` (from `list_storage_locations`) is sent as `pantryUuid`; omitted ⇒ location `1`; unknown ⇒ 404 `STORAGE_LOCATION_NOT_FOUND`. |
 | `reduce_pantry_amount` | `itemId`, `amountChange`, `autoRestock?`, `listId?` | `PUT …/pantryList/{itemId}/change-amount` | `amountChange` is a **delta** (negative consumes). `autoRestock` defaults to false. |
-| `update_pantry_item` | `itemId`, `name?`, `brand?`, `categoryUuid?`, `unitId?`, `notes?`, `bestBefore?`, `minimumAmount?`, `minimumAmountMode?`, `manageMinimumAmount?`, `listId?` | `GET` then `PUT …/pantryList/{itemId}` | Metadata only — use `reduce_pantry_amount` for stock. Fetches the current item first so omitted fields round-trip unchanged. Pass `null` to `brand`/`notes`/`bestBefore` to clear. `bestBefore` (`YYYY-MM-DD`) is written to every stock batch, so per-batch dates collapse into one. `minimumAmount` also switches `manageMinimumAmount` on unless that is passed as `false`. |
+| `update_pantry_item` | `itemId`, `name?`, `brand?`, `categoryUuid?`, `unitId?`, `notes?`, `bestBefore?`, `minimumAmount?`, `minimumAmountMode?`, `manageMinimumAmount?`, `storageLocationId?`, `listId?` | `GET` then `PUT …/pantryList/{itemId}` | Metadata only — use `reduce_pantry_amount` for stock. Fetches the current item first so omitted fields round-trip unchanged. Pass `null` to `brand`/`notes`/`bestBefore` to clear. `bestBefore` (`YYYY-MM-DD`) is written to every stock batch, so per-batch dates collapse into one. `minimumAmount` also switches `manageMinimumAmount` on unless that is passed as `false`. `storageLocationId` moves every stock batch there (dates kept); an id the list does not have is refused before the PUT. |
 | `reserve_pantry_for_recipe` | `recipeId?` or `recipeName?`, `items[]` (`itemId`, `packages?`, `content?`), `listId?` | `PUT …/pantryList/{itemId}/reservations/{recipeUuid}` per item (+ `GET …/pantryList` with `recipeName`) | Sets stock aside in `pantrySettings.savedForRecipe` without booking it out. `recipeName` is for recipes outside Pantrist: it reuses the id that name is already reserved under in the pantry, else makes up a new one. `content` is in the item's own `unitId`. |
 | `list_recipe_reservations` | `listId?` | `GET …/pantryList` | Reservations grouped by recipe: `[{ recipeId, recipeName?, items: [{ itemId, name, unitId, stock, contentVolume, amountSaved?, contentSaved? }] }]`. |
 | `cook_recipe` | `recipeId`, `autoRestock?`, `listId?` | `POST …/pantryList/reservations/{recipeUuid}/cooked` | Books every reservation of the recipe out, the way the app does (open packages first, then whole ones, a remainder leaves a package open), and removes the reservations. Returns `{ items, unbooked }`. |

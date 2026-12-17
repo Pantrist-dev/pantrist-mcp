@@ -3029,6 +3029,8 @@ export interface components {
             amount: number;
             /** @default pieces */
             unitId: string;
+            /** @description Storage location (pantry uuid, see GET /list/{listId}/pantries) to put the item in. Omitted: the built-in location "1". An unknown uuid is rejected with STORAGE_LOCATION_NOT_FOUND. */
+            pantryUuid?: string;
         };
         AddPantryByBarcodeDto: {
             barcode: string;
