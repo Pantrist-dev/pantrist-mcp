@@ -126,6 +126,9 @@ function respond(method?: string, url?: string, body?: string): unknown {
   }
   if (method === 'POST' && url === '/recipe') return JSON.parse(body ?? '{}');
   if (method === 'GET' && url === '/list/L9/pantryList') return pantry;
+  if (method === 'GET' && url === '/list/big/pantryList') {
+    return Array.from({ length: 450 }, (_, i) => ({ uuid: `i${i}`, name: `Item ${i}` }));
+  }
   if (method === 'PUT' && url?.includes('/reservations/')) {
     const itemId = url.split('/')[4];
     return pantry.find((item) => item.uuid === itemId);
@@ -325,6 +328,8 @@ const {
   describeStorageLocations,
   groupReservations,
   recipeIdForName,
+  toItem,
+  toItems,
 } = await import('./tools.js');
 afterEach(() => clearParseCache());
 const toolServer = new McpServer({ name: 'test', version: '0' });
@@ -1192,4 +1197,83 @@ test('get_ai_quota passes the quota through', async () => {
   received.length = 0;
   await callTool('get_ai_quota', {});
   assert.deepEqual(routes(), ['GET /ai-quota']);
+});
+
+const fullItem = {
+  uuid: 'i1',
+  name: 'Bio-Milch',
+  brand: 'Alnatura',
+  amount: 2,
+  unitId: 'l',
+  contentVolume: 1,
+  notes: null,
+  tags: [],
+  manageMinimumAmount: false,
+  minimumAmount: 0,
+  discountType: 'percentage',
+  imageUrl: 'https://img/milk.jpg',
+  nutriments: { proteins: 3.4 },
+  pricePerMarket: { coop: { price: 1.2 } },
+  pantrySettings: { articleList: [{ pantryUuid: '1', count: 2 }] },
+} as unknown as Parameters<typeof toItem>[0];
+
+test('toItem leaves out empty and detail fields, keeps zero and false', () => {
+  assert.deepEqual(toItem(fullItem), {
+    uuid: 'i1',
+    name: 'Bio-Milch',
+    brand: 'Alnatura',
+    amount: 2,
+    unitId: 'l',
+    contentVolume: 1,
+    manageMinimumAmount: false,
+    minimumAmount: 0,
+    pantrySettings: { articleList: [{ pantryUuid: '1', count: 2 }] },
+  });
+});
+
+test('toItem keeps the kind of an actual discount, and everything on request', () => {
+  assert.equal(toItem({ ...fullItem, discount: 10 }).discountType, 'percentage');
+  const detailed = toItem(fullItem, true);
+  assert.equal(detailed.imageUrl, 'https://img/milk.jpg');
+  assert.deepEqual(detailed.nutriments, { proteins: 3.4 });
+  assert.ok(!('notes' in detailed));
+});
+
+test('toItems searches name and brand', () => {
+  const names = (search?: string) =>
+    toItems([fullItem, { ...fullItem, name: 'Reis', brand: null }], { search }).map(
+      (item) => item.name,
+    );
+  assert.deepEqual(names(), ['Bio-Milch', 'Reis']);
+  assert.deepEqual(names('milch'), ['Bio-Milch']);
+  assert.deepEqual(names('ALNATURA'), ['Bio-Milch']);
+  assert.deepEqual(names('kaffee'), []);
+});
+
+test('list_pantry_items answers the matching items without the details', async () => {
+  received.length = 0;
+  const { content } = await callTool('list_pantry_items', {
+    listId: 'L9',
+    search: 'reis',
+  });
+  assert.equal(received[0].url, '/list/L9/pantryList');
+  const items = JSON.parse(content[0].text) as { uuid: string }[];
+  assert.deepEqual(items.map((item) => item.uuid), ['rice']);
+});
+
+test('list_pantry_items pages a long pantry and says so', async () => {
+  const page = async (n?: number) => {
+    const { content } = await callTool('list_pantry_items', { listId: 'big', page: n });
+    return {
+      items: JSON.parse(content[0].text) as { uuid: string }[],
+      note: content[1]?.text,
+    };
+  };
+  const first = await page();
+  assert.equal(first.items.length, 200);
+  assert.match(first.note, /^Items 1 to 200 of 450\. Pass page: 2/);
+  const last = await page(3);
+  assert.deepEqual([last.items.length, last.items[0].uuid], [50, 'i400']);
+  assert.equal(last.note, 'Items 401 to 450 of 450.');
+  assert.match((await page(4)).note, /Page 4 is empty, there are 450 items/);
 });

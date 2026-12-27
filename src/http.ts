@@ -1,12 +1,13 @@
 import express from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer } from './server.js';
-import { AUTH_SERVER, BASE, tokenStore } from './api.js';
+import { AUTH_SERVER, BASE, isExpiredToken, tokenStore } from './api.js';
 
 const PORT = Number(process.env.PORT ?? 8787);
 const PUBLIC_URL = (
   process.env.MCP_PUBLIC_URL ?? `http://localhost:${PORT}`
 ).replace(/\/+$/, '');
+const MCP_PATH = '/mcp';
 const PRM_PATH = '/.well-known/oauth-protected-resource';
 
 // Optional DNS-rebinding protection: when MCP_ALLOWED_HOSTS / _ORIGINS are
@@ -35,30 +36,50 @@ app.use(express.json({ limit: BODY_LIMIT }));
 app.get('/healthz', (_req, res) => res.json({ status: 'ok' }));
 
 /**
+ * Proof for the ChatGPT plugin directory that this host is ours: the token
+ * its submission form shows, as plain text. Not configured, no route.
+ */
+const openAiChallenge = process.env.OPENAI_APPS_CHALLENGE?.trim();
+if (openAiChallenge) {
+  app.get('/.well-known/openai-apps-challenge', (_req, res) => {
+    res.type('text/plain').send(openAiChallenge);
+  });
+}
+
+/**
  * RFC 9728 Protected Resource Metadata. The MCP client fetches this (pointed
  * here by the 401 `WWW-Authenticate` challenge below) to learn which
  * Authorization Server to run the OAuth flow against — the Pantrist API,
  * whose discovery + DCR + token endpoints handle the rest. Always its public
  * URL (`AUTH_SERVER`), never the in-cluster `BASE` the REST calls may use.
+ *
+ * `resource` has to be the URL people enter in their client, path included,
+ * and RFC 9728 puts the document of a resource with a path under that path;
+ * the root one stays for clients that only look there.
  */
-app.get(PRM_PATH, (_req, res) => {
+app.get([`${PRM_PATH}${MCP_PATH}`, PRM_PATH], (_req, res) => {
   res.json({
-    resource: PUBLIC_URL,
+    resource: `${PUBLIC_URL}${MCP_PATH}`,
     authorization_servers: [AUTH_SERVER],
     bearer_methods_supported: ['header'],
   });
 });
 
-function challenge(res: express.Response) {
+function challenge(res: express.Response, expired = false) {
+  const metadata = `resource_metadata="${PUBLIC_URL}${PRM_PATH}${MCP_PATH}"`;
   res
     .status(401)
     .set(
       'WWW-Authenticate',
-      `Bearer resource_metadata="${PUBLIC_URL}${PRM_PATH}"`,
+      expired
+        ? `Bearer error="invalid_token", error_description="The access token expired", ${metadata}`
+        : `Bearer ${metadata}`,
     )
     .json({
-      error: 'unauthorized',
-      error_description: 'Missing or invalid Bearer token',
+      error: expired ? 'invalid_token' : 'unauthorized',
+      error_description: expired
+        ? 'The access token expired'
+        : 'Missing or invalid Bearer token',
     });
 }
 
@@ -68,7 +89,7 @@ function challenge(res: express.Response) {
  * the Authorization Server), so we just forward it via the per-request
  * AsyncLocalStorage context that `api()` reads.
  */
-app.post('/mcp', (req, res, next) => {
+app.post(MCP_PATH, (req, res, next) => {
   void handleMcpRequest(req, res).catch(next);
 });
 
@@ -82,6 +103,12 @@ async function handleMcpRequest(
     return;
   }
   const token = auth.slice('Bearer '.length);
+  // Here, while the status can still say so: once a tool runs, the answer is
+  // a 200 and the client never learns that a refresh would have helped.
+  if (isExpiredToken(token)) {
+    challenge(res, true);
+    return;
+  }
 
   const server = createServer();
   const transport = new StreamableHTTPServerTransport({
@@ -127,8 +154,8 @@ app.use(
 
 // Stateless mode keeps no sessions, so the SSE GET and session DELETE that
 // Streamable HTTP also defines have nothing to attach to.
-app.get('/mcp', (_req, res) => res.status(405).set('Allow', 'POST').end());
-app.delete('/mcp', (_req, res) => res.status(405).set('Allow', 'POST').end());
+app.get(MCP_PATH, (_req, res) => res.status(405).set('Allow', 'POST').end());
+app.delete(MCP_PATH, (_req, res) => res.status(405).set('Allow', 'POST').end());
 
 const httpServer = app.listen(PORT, () => {
   console.error(

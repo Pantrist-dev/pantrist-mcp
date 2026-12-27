@@ -1,6 +1,10 @@
 # Tool reference
 
-22 curated tools. Most accept an optional `listId`; if omitted it falls back to
+32 curated tools. Every tool has a title and explicit `readOnlyHint`,
+`destructiveHint` and `openWorldHint` annotations (`src/tools.ts`, `read` / `add`
+/ `change`): clients decide by them when to ask, and the connector directories
+refuse a server without them. A tool that can overwrite, book out or delete
+something counts as destructive. Most accept an optional `listId`; if omitted it falls back to
 `PANTRIST_LIST_ID` **in stdio mode only** (HTTP mode requires it explicitly —
 call `list_lists` to discover ids). All map to public REST endpoints except
 `whoami`, whose route the API tags app-specific.
@@ -10,11 +14,11 @@ call `list_lists` to discover ids). All map to public REST endpoints except
 | `list_lists` | — | `GET /list` | Returns the lists/pantries the user can access. Use an `id` as `listId`. |
 | `whoami` | — | `GET /user-management/me` | Email, display name, login method and uid of the connected account. For support: an empty `list_lists` usually means the app is signed in to a different account. |
 | `list_supermarkets` | `listId?` | `GET /list/{listId}/supermarkets` | `{ uid, name }` of each market on the list, for `supermarketIds` below. |
-| `list_shopping_items` | `listId?` | `GET /list/{listId}/shoppingList` | Full item objects (`ArticleDto`). |
+| `list_shopping_items` | `search?`, `includeDetails?`, `page?`, `listId?` | `GET /list/{listId}/shoppingList` | Items without empty and detail fields, see [Item shape](#item-shape). |
 | `add_shopping_item` | `name`, `supermarketIds?`, `listId?` | `POST …/shoppingList/add-by-name` | Returns the created item. `supermarketIds` puts it on those markets; an unknown uid is a 400. |
 | `check_shopping_item` | `itemId`, `listId?` | `POST …/shoppingList/{itemId}/check` | Marks done / removes / moves to pantry per list settings. |
 | `delete_shopping_item` | `itemId`, `listId?` | `DELETE …/shoppingList/{itemId}` | Returns a confirmation string (204 upstream). |
-| `list_pantry_items` | `listId?` | `GET /list/{listId}/pantryList` | Full item objects. |
+| `list_pantry_items` | `search?`, `includeDetails?`, `page?`, `listId?` | `GET /list/{listId}/pantryList` | As above. |
 | `list_storage_locations` | `listId?` | `GET /list/{listId}/pantries` | `{ id, name, path, parentId? }` per location. The built-in location `1` is named "General" unless renamed; `path` is "Fridge > Door" for a nested one. |
 | `add_pantry_item` | `name`, `amount?`, `unitId?`, `storageLocationId?`, `listId?` | `POST …/pantryList/add-by-name` | `amount`/`unitId` omitted ⇒ API defaults (1 / `pieces`). `storageLocationId` (from `list_storage_locations`) is sent as `pantryUuid`; omitted ⇒ location `1`; unknown ⇒ 404 `STORAGE_LOCATION_NOT_FOUND`. |
 | `reduce_pantry_amount` | `itemId`, `amountChange`, `autoRestock?`, `listId?` | `PUT …/pantryList/{itemId}/change-amount` | `amountChange` is a **delta** (negative consumes). `autoRestock` defaults to false. |
@@ -42,8 +46,10 @@ call `list_lists` to discover ids). All map to public REST endpoints except
 
 ## Item shape
 
-List/pantry tools return `ArticleDto` objects. The fields most useful to a
-model:
+Item tools return the API's `ArticleDto` without empty fields and, unless
+`includeDetails` is set, without pictures, nutrition values, prices per market,
+shelf-life and automation settings. Lists come in pages of 200. The fields most
+useful to a model:
 
 ```jsonc
 {
@@ -54,7 +60,7 @@ model:
   "categoryUuid": "string",
   "barcode": "string | string[] | null",
   "lastModified": 1700000000000  // epoch ms
-  // …plus ~20 more fields; the whole object is passed through as JSON
+  // …plus the pantry settings, minimum stock, price, notes, tags
 }
 ```
 

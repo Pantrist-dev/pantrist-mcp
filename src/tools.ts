@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {
+  McpServer,
+  type ToolCallback,
+} from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import {
   BASE,
@@ -326,11 +330,126 @@ function text(data: unknown) {
             ? 'Done.'
             : typeof data === 'string'
               ? data
-              : JSON.stringify(data, null, 2),
+              : JSON.stringify(data),
       },
     ],
   };
 }
+
+/**
+ * What the item tools leave out by default: pictures, display and automation
+ * settings, and catalog data that answers few questions but makes up most of
+ * an item. A pantry of a thousand items would not fit a conversation with it.
+ */
+const ITEM_DETAIL_FIELDS = new Set<string>([
+  'imageUrl', 'additionalImageUrls', 'nutriments', 'pricePerMarket',
+  'genericPriceFromCatalog', 'complexBestBeforeData', 'defaultBestBeforeDays',
+  'predefinedPantry', 'householdDetails', 'weighing', 'autoReduce',
+  'disableMinAmount', 'mergeDifferentContent', 'ingredientId', 'listId',
+  'placeholderForCategoryUuid', 'lastInventoryDate',
+] satisfies (keyof ArticleDto)[]);
+
+/** Discount fields say something only next to an actual discount. */
+const DISCOUNT_FIELDS = new Set<string>([
+  'discountType', 'discountPerUnitOrTotal',
+] satisfies (keyof ArticleDto)[]);
+
+function isEmpty(value: unknown): boolean {
+  return (
+    value === null ||
+    value === undefined ||
+    value === '' ||
+    (Array.isArray(value) && value.length === 0)
+  );
+}
+
+/** An item as the tools answer it: no empty fields, details only on request. */
+export function toItem(article: ArticleDto, includeDetails = false) {
+  return Object.fromEntries(
+    Object.entries(article).filter(
+      ([key, value]) =>
+        !isEmpty(value) &&
+        (includeDetails ||
+          (!ITEM_DETAIL_FIELDS.has(key) &&
+            (article.discount || !DISCOUNT_FIELDS.has(key)))),
+    ),
+  );
+}
+
+/** The items whose name or brand contains `search`, all without one. */
+export function toItems(
+  articles: ArticleDto[],
+  { search, includeDetails }: { search?: string; includeDetails?: boolean },
+) {
+  const wanted = search?.trim().toLocaleLowerCase();
+  return articles
+    .filter(
+      ({ name, brand }) =>
+        !wanted || `${name} ${brand ?? ''}`.toLocaleLowerCase().includes(wanted),
+    )
+    .map((article) => toItem(article, includeDetails));
+}
+
+/** Items per page of the two item lists; about 100 KB, which clients still take. */
+const ITEM_PAGE_SIZE = 200;
+
+/**
+ * One page of items. Lists that fit stay the plain array; a longer one gets a
+ * second text saying so, or the model would take page 1 for everything.
+ */
+function itemsText(
+  articles: ArticleDto[],
+  {
+    page = 1,
+    ...options
+  }: { search?: string; includeDetails?: boolean; page?: number },
+) {
+  const items = toItems(articles, options);
+  const start = (page - 1) * ITEM_PAGE_SIZE;
+  const shown = items.slice(start, start + ITEM_PAGE_SIZE);
+  const answer = text(shown);
+  if (shown.length === items.length) return answer;
+  const range = shown.length
+    ? `Items ${start + 1} to ${start + shown.length} of ${items.length}.`
+    : `Page ${page} is empty, there are ${items.length} items.`;
+  const more =
+    start + shown.length < items.length && shown.length
+      ? ` Pass page: ${page + 1} for more, or narrow it down with search.`
+      : '';
+  return {
+    content: [...answer.content, { type: 'text' as const, text: range + more }],
+  };
+}
+
+/** The answer of a tool that writes one item; the API may answer without it. */
+function itemText(article: unknown) {
+  return text(
+    article && typeof article === 'object' ? toItem(article as ArticleDto) : article,
+  );
+}
+
+const itemListArgs = {
+  search: z
+    .string()
+    .optional()
+    .describe(
+      'Only items whose name or brand contains this text (case-insensitive). Use it when looking for particular items; a pantry can hold a thousand.',
+    ),
+  includeDetails: z
+    .boolean()
+    .optional()
+    .describe(
+      'true: also return picture URLs, nutrition values, prices per market, shelf-life and automation settings. Makes the answer several times longer, so combine it with `search`. Defaults to false.',
+    ),
+  page: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe(
+      `1-based page; ${ITEM_PAGE_SIZE} items per page. Defaults to 1. The answer says when there are more.`,
+    ),
+};
 
 /**
  * Recipe fields shared by `create_recipe` and `update_recipe`. All optional
@@ -858,7 +977,7 @@ const importLanguage = z
   .describe('Language the recipe is translated into and saved as. Defaults to "de-DE".');
 
 const importRateLimit =
-  'Cost and limits: every parse is one AI use — unlimited with Pantrist Premium, otherwise a few per month (check `get_ai_quota` before a batch); `ai_quota_exhausted` means none are left this month. A save right after a dry run of the same arguments reuses that parse (for 30 minutes) and costs nothing extra. The parse route allows 10 calls per minute (counted per connection IP, shared by everyone on this MCP server): pace a batch to about one call every 7 seconds and wait `retryAfter` seconds on `rate_limited`.';
+  'Cost and limits: every parse is one AI use, limited per month depending on the account (check `get_ai_quota` before a batch); `ai_quota_exhausted` means none are left this month. A save right after a dry run of the same arguments reuses that parse (for 30 minutes) and costs nothing extra. The parse route allows 10 calls per minute (counted per connection IP, shared by everyone on this MCP server): pace a batch to about one call every 7 seconds and wait `retryAfter` seconds on `rate_limited`.';
 
 /** Your own recipes per normalized link, from `POST /recipe/by-links`. */
 async function recipesByLinks(links: string[]): Promise<Record<string, string[]>> {
@@ -965,21 +1084,64 @@ const storageLocationIdArg = z
   );
 
 /**
+ * What a tool does to the user's data, as the connector directories and the
+ * clients' permission prompts read it. Every hint is set explicitly: a
+ * missing one makes a client assume the worst case.
+ */
+interface ToolKind extends ToolAnnotations {
+  title: string;
+}
+
+const kind =
+  (readOnlyHint: boolean, destructiveHint: boolean, openWorldHint: boolean) =>
+  (title: string): ToolKind => ({
+    title,
+    readOnlyHint,
+    destructiveHint,
+    openWorldHint,
+  });
+
+/** Only reads. */
+const read = kind(true, false, false);
+/** Adds something and leaves what is there alone. */
+const add = kind(false, false, false);
+/** Overwrites, books out or deletes something that is there. */
+const change = kind(false, true, false);
+/** The same two for tools that fetch a given URL or can publish a recipe. */
+const addOpen = kind(false, false, true);
+const changeOpen = kind(false, true, true);
+
+/**
  * Curated tool set mapped onto the real Pantrist REST routes via the typed
  * `openapi-fetch` client. Deliberately a focused subset — not every endpoint —
  * so the model's tool context stays legible.
  */
 export function registerTools(server: McpServer): void {
+  const tool = <Args extends z.ZodRawShape>(
+    name: string,
+    { title, ...hints }: ToolKind,
+    description: string,
+    inputSchema: Args,
+    handler: ToolCallback<Args>,
+  ) =>
+    server.registerTool(
+      name,
+      { title, description, inputSchema, annotations: { title, ...hints } },
+      handler,
+    );
+
   // --- discovery -----------------------------------------------------------
-  server.tool(
+  tool(
     'list_lists',
+    read('List shopping lists and pantries'),
     'List the shopping lists / pantries the authenticated user can access. Read-only. Returns an array of list objects each with `uuid`, `name`, and the user\'s role on that list — use a returned `uuid` as the `listId` argument for every other tool here.',
     {},
     async () => text(unwrap(await client().GET('/list'))),
   );
 
-  server.tool(
+  tool(
     'whoami',
+    read('Show connected account'),
     'Show which Pantrist account this connection is signed in as. Read-only. Returns `email`, `displayName`, `loginMethod` ("google.com", "apple.com" or "facebook.com"; an email/password account may show "password" or null) and `uid`. Use it when `list_lists` comes back empty or lacks a list the user expects: the user is then usually signed in to the Pantrist app with a different account, or uses the app without one.',
     {},
     async () => {
@@ -998,16 +1160,18 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'get_ai_quota',
-    'Show how many AI features the user may still start this month. Read-only. Recipe imports (`import_recipe_from_url`, `import_recipe_from_images`) cost one use each. Returns `{ unlimited, limit, used, remaining }`: `unlimited: true` with Pantrist Premium (then `remaining` is 0 and means nothing), otherwise `remaining` of the monthly `limit`. Check it before a batch import.',
+    read('Show remaining AI uses'),
+    'Show how many AI features the user may still start this month. Read-only. Recipe imports (`import_recipe_from_url`, `import_recipe_from_images`) cost one use each. Returns `{ unlimited, limit, used, remaining }`: `unlimited: true` means there is no limit (then `remaining` is 0 and means nothing), otherwise `remaining` of the monthly `limit`. Check it before a batch import.',
     {},
     async () => text(await request('GET', '/ai-quota')),
   );
 
   // --- shopping list -------------------------------------------------------
-  server.tool(
+  tool(
     'list_supermarkets',
+    read('List markets'),
     'List the markets (supermarkets, shops) set up on the list `listId`. Read-only. Returns an array of `{ uid, name }`. Pass a `uid` in `supermarketIds` of `add_shopping_item` to put an item on that market\'s list, instead of writing the shop into the item name.',
     { ...listIdArg },
     async ({ listId }) => {
@@ -1022,23 +1186,26 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'list_shopping_items',
-    'List all items currently on the shopping list for `listId`. Read-only. Returns an array of `ArticleDto` objects (`uuid`, `name`, `amount`, `unitId`, `categoryUuid`, `pantrySettings`, …); empty array if the list is empty. For pantry items use `list_pantry_items`; to add a new shopping item use `add_shopping_item`.',
-    { ...listIdArg },
-    async ({ listId }) =>
-      text(
+    read('List shopping items'),
+    'List all items currently on the shopping list for `listId`. Read-only. Returns an array of items (`uuid`, `name`, `amount`, `unitId`, `categoryUuid`, `pantrySettings`, …); empty fields are left out; empty array if the list is empty. For pantry items use `list_pantry_items`; to add a new shopping item use `add_shopping_item`.',
+    { ...itemListArgs, ...listIdArg },
+    async ({ search, includeDetails, page, listId }) =>
+      itemsText(
         unwrap(
           await client().GET('/list/{listId}/shoppingList', {
             params: { path: { listId: resolveListId(listId) } },
           }),
         ),
+        { search, includeDetails, page },
       ),
   );
 
-  server.tool(
+  tool(
     'add_shopping_item',
-    'Add an item to the shopping list by name. The API matches `name` against the user\'s article catalog: an existing article is reused (its category, unit and price history preserved); a new article is created on first use. To have it bought at a particular shop, pass that market in `supermarketIds` (from `list_supermarkets`); never put the shop into `name`. Returns the resulting `ArticleDto`. To add directly to the pantry instead use `add_pantry_item`; to mark an existing shopping item bought use `check_shopping_item`.',
+    add('Add shopping item'),
+    'Add an item to the shopping list by name. The API matches `name` against the user\'s article catalog: an existing article is reused (its category, unit and price history preserved); a new article is created on first use. To have it bought at a particular shop, pass that market in `supermarketIds` (from `list_supermarkets`); never put the shop into `name`. Returns the resulting item. To add directly to the pantry instead use `add_pantry_item`; to mark an existing shopping item bought use `check_shopping_item`.',
     {
       name: z
         .string()
@@ -1054,7 +1221,7 @@ export function registerTools(server: McpServer): void {
       ...listIdArg,
     },
     async ({ name, supermarketIds, listId }) =>
-      text(
+      itemText(
         unwrap(
           await client().POST('/list/{listId}/shoppingList/add-by-name', {
             params: { path: { listId: resolveListId(listId) } },
@@ -1064,8 +1231,9 @@ export function registerTools(server: McpServer): void {
       ),
   );
 
-  server.tool(
+  tool(
     'check_shopping_item',
+    change('Check off shopping item'),
     'Check off a shopping-list item. The list\'s settings decide the actual effect: `markDone` flags the item as bought (stays on the list, struck through), `removeOnCheck` deletes it, and `moveOnCheck` transfers it into the pantry. Mutates state and returns the updated row. To unconditionally remove regardless of list settings use `delete_shopping_item`; for stock changes on a pantry item use `reduce_pantry_amount`.',
     {
       itemId: z
@@ -1076,7 +1244,7 @@ export function registerTools(server: McpServer): void {
       ...listIdArg,
     },
     async ({ itemId, listId }) =>
-      text(
+      itemText(
         unwrap(
           await client().POST(
             '/list/{listId}/shoppingList/{itemId}/check',
@@ -1086,8 +1254,9 @@ export function registerTools(server: McpServer): void {
       ),
   );
 
-  server.tool(
+  tool(
     'delete_shopping_item',
+    change('Delete shopping item'),
     'Remove an item from the shopping list, unconditionally and irreversibly (no soft-delete, not affected by list `removeOnCheck` setting). Returns a confirmation string; the row is gone after the call returns. Use `check_shopping_item` instead if you want list-setting-dependent behaviour (mark done / move to pantry) rather than a hard delete.',
     {
       itemId: z
@@ -1108,30 +1277,34 @@ export function registerTools(server: McpServer): void {
   );
 
   // --- pantry --------------------------------------------------------------
-  server.tool(
+  tool(
     'list_storage_locations',
+    read('List storage locations'),
     'List the storage locations (fridge, freezer, cellar, …) of the pantry on the list `listId`. Read-only. Returns an array of `{ id, name, path, parentId? }`; `path` names a location inside another one as "Fridge > Door". New items go to the location with id `1` when no location is given. Pass an `id` as `storageLocationId` to `add_pantry_item` or `update_pantry_item`. A pantry item\'s locations are `pantrySettings.articleList[].pantryUuid` in `list_pantry_items`.',
     { ...listIdArg },
     async ({ listId }) => text(await fetchStorageLocations(resolveListId(listId))),
   );
 
-  server.tool(
+  tool(
     'list_pantry_items',
-    'List all items currently stocked in the pantry for `listId`. Read-only. Returns an array of `ArticleDto` objects (`uuid`, `name`, `amount` = current stock, `unitId`, `pantrySettings.earliestBestBefore` for expiry tracking, `minimumAmount` (in packages, or in content of `unitId` when `minimumAmountMode` is `content`, e.g. 3 rolls out of packs of 8 with `contentVolume` 8), `pantrySettings.savedForRecipe` = stock already reserved for recipes (see `list_recipe_reservations`), `pantrySettings.articleList[].pantryUuid` = the storage location of each stock batch (names from `list_storage_locations`), …); empty array if the pantry is empty. For shopping items use `list_shopping_items`; for stock changes on an existing item use `reduce_pantry_amount`; for metadata changes use `update_pantry_item`.',
-    { ...listIdArg },
-    async ({ listId }) =>
-      text(
+    read('List pantry items'),
+    'List all items currently stocked in the pantry for `listId`. Read-only. Returns an array of items (`uuid`, `name`, `amount` = current stock, `unitId`, `pantrySettings.earliestBestBefore` for expiry tracking, `minimumAmount` (in packages, or in content of `unitId` when `minimumAmountMode` is `content`, e.g. 3 rolls out of packs of 8 with `contentVolume` 8), `pantrySettings.savedForRecipe` = stock already reserved for recipes (see `list_recipe_reservations`), `pantrySettings.articleList[].pantryUuid` = the storage location of each stock batch (names from `list_storage_locations`), …); empty fields are left out; empty array if the pantry is empty. For shopping items use `list_shopping_items`; for stock changes on an existing item use `reduce_pantry_amount`; for metadata changes use `update_pantry_item`.',
+    { ...itemListArgs, ...listIdArg },
+    async ({ search, includeDetails, page, listId }) =>
+      itemsText(
         unwrap(
           await client().GET('/list/{listId}/pantryList', {
             params: { path: { listId: resolveListId(listId) } },
           }),
         ),
+        { search, includeDetails, page },
       ),
   );
 
-  server.tool(
+  tool(
     'add_pantry_item',
-    'Add a new item to the pantry by name. The API matches `name` against the user\'s article catalog: an existing article is reused (its category, unit, price history preserved); a new article is created on first use. Without `storageLocationId` it goes to the location with id `1` (see `list_storage_locations`). Returns the resulting `ArticleDto`. Use `reduce_pantry_amount` to change stock on an item already in the pantry; use `update_pantry_item` to rename or change unit / category / storage location; use `add_shopping_item` to put it on the shopping list instead.',
+    add('Add pantry item'),
+    'Add a new item to the pantry by name. The API matches `name` against the user\'s article catalog: an existing article is reused (its category, unit, price history preserved); a new article is created on first use. Without `storageLocationId` it goes to the location with id `1` (see `list_storage_locations`). Returns the resulting item. Use `reduce_pantry_amount` to change stock on an item already in the pantry; use `update_pantry_item` to rename or change unit / category / storage location; use `add_shopping_item` to put it on the shopping list instead.',
     {
       name: z
         .string()
@@ -1170,7 +1343,7 @@ export function registerTools(server: McpServer): void {
       if (amount !== undefined) body.amount = amount;
       if (unitId !== undefined) body.unitId = unitId;
       if (storageLocationId !== undefined) body.pantryUuid = storageLocationId;
-      return text(
+      return itemText(
         unwrap(
           await client().POST('/list/{listId}/pantryList/add-by-name', {
             params: { path: { listId: resolveListId(listId) } },
@@ -1184,9 +1357,10 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'reduce_pantry_amount',
-    'Change the stock of an existing pantry item by a delta. Mutates state and returns the updated `ArticleDto`. If `autoRestock` is true and the new amount lands at or below the item\'s `minimumAmount`, the item is also added to the shopping list in the same call. Use `add_pantry_item` to create a new pantry entry; use `update_pantry_item` for metadata (name / unit / category) — this tool only touches stock.',
+    change('Change pantry stock'),
+    'Change the stock of an existing pantry item by a delta. Mutates state and returns the updated item. If `autoRestock` is true and the new amount lands at or below the item\'s `minimumAmount`, the item is also added to the shopping list in the same call. Use `add_pantry_item` to create a new pantry entry; use `update_pantry_item` for metadata (name / unit / category) — this tool only touches stock.',
     {
       itemId: z
         .string()
@@ -1207,7 +1381,7 @@ export function registerTools(server: McpServer): void {
       ...listIdArg,
     },
     async ({ itemId, amountChange, autoRestock, listId }) =>
-      text(
+      itemText(
         unwrap(
           await client().PUT(
             '/list/{listId}/pantryList/{itemId}/change-amount',
@@ -1220,9 +1394,10 @@ export function registerTools(server: McpServer): void {
       ),
   );
 
-  server.tool(
+  tool(
     'update_pantry_item',
-    'Update an existing pantry item\'s metadata (rename, change unit, category, brand, notes, best-before date, minimum amount, storage location). Internally fetches the current `ArticleDto` and PUTs back a merged copy — only the fields you pass change; everything else (current stock, price history, image URLs, autoRestock config) round-trips unchanged. Two API calls per invocation. Returns the updated `ArticleDto`. Use `reduce_pantry_amount` for stock changes — this tool only touches metadata.',
+    change('Update pantry item'),
+    'Update an existing pantry item\'s metadata (rename, change unit, category, brand, notes, best-before date, minimum amount, storage location). Internally fetches the current item and PUTs back a merged copy — only the fields you pass change; everything else (current stock, price history, image URLs, autoRestock config) round-trips unchanged. Two API calls per invocation. Returns the updated item. Use `reduce_pantry_amount` for stock changes — this tool only touches metadata.',
     {
       itemId: z
         .string()
@@ -1311,7 +1486,7 @@ export function registerTools(server: McpServer): void {
           ? { pantryUuid: storageLocationId }
           : {}),
       });
-      return text(
+      return itemText(
         unwrap(
           await client().PUT('/list/{listId}/pantryList/{itemId}', {
             params: { path: { listId: resolvedListId, itemId } },
@@ -1323,8 +1498,9 @@ export function registerTools(server: McpServer): void {
   );
 
   // --- recipe reservations -------------------------------------------------
-  server.tool(
+  tool(
     'reserve_pantry_for_recipe',
+    change('Reserve pantry stock for a recipe'),
     'Set pantry stock aside for a recipe that is going to be cooked, so it is not planned twice. Nothing leaves the stock yet: once the recipe is cooked call `cook_recipe`, if it will not be cooked call `release_recipe_reservation`. Works for a Pantrist recipe (`recipeId`) and for one that only exists elsewhere, a website or a cookbook (`recipeName`); the app shows both under "reserved". Reserving an item again for the same recipe replaces its earlier amount. Check `list_pantry_items` (stock, `contentVolume`, existing `pantrySettings.savedForRecipe`) first so you only reserve what is there and not already reserved. Returns the `recipeId` to cook or release it with, and the reserved items.',
     {
       recipeId: z
@@ -1418,8 +1594,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'list_recipe_reservations',
+    read('List recipe reservations'),
     'List what pantry stock is set aside for which recipe. Read-only. Returns `[{ recipeId, recipeName?, items: [{ itemId, name, unitId, stock, contentVolume, amountSaved?, contentSaved? }] }]`, empty when nothing is reserved. `recipeName` is set for recipes known only by name; for Pantrist recipes look the name up with `get_recipe`. `amountSaved` counts packages, `contentSaved` content in `unitId`. Use the `recipeId` with `cook_recipe` or `release_recipe_reservation`.',
     { ...listIdArg },
     async ({ listId }) =>
@@ -1434,8 +1611,9 @@ export function registerTools(server: McpServer): void {
       ),
   );
 
-  server.tool(
+  tool(
     'cook_recipe',
+    change('Book out a cooked recipe'),
     'Book a cooked recipe out of the pantry: every item reserved for it loses what was reserved, the way the app does it (open packages first, then whole ones; a remainder leaves a package open), and the reservations are removed. Only for stock reserved with `reserve_pantry_for_recipe`; for anything else use `reduce_pantry_amount`. Returns `{ items, unbooked }`: the items as they stand afterwards, and reserved content the stock could no longer cover (worth mentioning to the user). Fails with 404 when nothing is reserved for the recipe.',
     {
       recipeId: z
@@ -1474,8 +1652,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'release_recipe_reservation',
+    change('Release recipe reservation'),
     'Drop the reservations of a recipe that will not be cooked after all, from every item or only from `itemId`. The stock is left as it is; to book a cooked recipe out use `cook_recipe`. Returns the names of the items that were released.',
     {
       recipeId: z
@@ -1515,8 +1694,9 @@ export function registerTools(server: McpServer): void {
   );
 
   // --- recipes -------------------------------------------------------------
-  server.tool(
+  tool(
     'search_recipes',
+    read('Search recipes'),
     'Search recipes by free-text and optional category filters. `scope` decides whose recipes: "all" (default) covers the user\'s own recipes, those of everyone they share a list with AND public recipes of other users; "household" only the user\'s own and those of the people they share a list with, private ones included, without anyone else\'s public recipes — use it for "our recipes" / "recipes from my shared lists"; "own" only recipes the user authored — use that before creating one, to tell whether it is already theirs. Read-only and paginated — returns an array of up to 10 `RecipeDto`s per page; a page with fewer than 10 is the last one. To check many source links for duplicates at once use `find_recipes_by_link`; to fetch a single recipe by uuid use `get_recipe`.',
     {
       searchString: z
@@ -1577,8 +1757,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'find_recipes_by_link',
+    read('Find recipes by link'),
     'Check which source links are already among the user\'s OWN recipes, for de-duplicating an import before it runs. Matches a recipe\'s `link` and its `source.originalUrl`, both normalized: tracking parameters (`igsh`, `utm_*`, `si`, …), `www.`, the fragment and a trailing slash are ignored. Read-only, one API call for up to 500 links. Returns `{ [url]: recipeUuid[] }` keyed by each url exactly as passed; `[]` means not imported yet.',
     {
       urls: z
@@ -1590,8 +1771,9 @@ export function registerTools(server: McpServer): void {
     async ({ urls }) => text(await recipesByLinks(urls)),
   );
 
-  server.tool(
+  tool(
     'get_recipe',
+    read('Get recipe'),
     'Get a single recipe by its uuid. Read-only. Returns a full `RecipeDto` with `name`, `description`, `ingredients[]`, `steps[]`, `imageUrls[]`, `totalTime`, `categories[]`, etc. Use `search_recipes` to discover recipe uuids; use `delete_recipe` to remove one you own.',
     {
       recipeId: z
@@ -1610,8 +1792,9 @@ export function registerTools(server: McpServer): void {
       ),
   );
 
-  server.tool(
+  tool(
     'delete_recipe',
+    change('Delete recipe'),
     'Delete a recipe you own, unconditionally and irreversibly. A recipe of another user, also one shared through a list, answers 404 as if it did not exist; that error surfaces verbatim to the caller. Preview with `get_recipe` before calling to confirm authorship and contents.',
     {
       recipeId: z
@@ -1630,8 +1813,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'create_recipe',
+    addOpen('Create recipe'),
     'Create a new recipe owned by the signed-in user and optionally file it into recipe collections. Always creates a new recipe, even when one with the same name exists — call `search_recipes` with `ownOnly: true` (or `find_recipes_by_link` for an imported post) first if the recipe might already be there, and change an existing one with `update_recipe` instead. To import a post or web page, prefer `import_recipe_from_url`, which records the author and platform. Ingredient names are resolved against the shared ingredient catalog (for matching with the pantry); this creates no articles in the shopping or pantry catalog. Recipes belong to the user, not to a list, so there is no `listId`. Returns the saved `RecipeDto`, the same shape as `get_recipe`; its `uuid` is the `recipeId` for follow-up calls. When the image could not be stored, the answer also carries `warnings`.',
     {
       ...recipeFieldArgs,
@@ -1654,8 +1838,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'update_recipe',
+    changeOpen('Update recipe'),
     'Change a recipe the user owns. Only the fields you pass change; everything else (image, allergens, nutriments, partial steps) round-trips unchanged. `ingredients`, `steps` and `categories` are replaced as a whole, never merged: to fix one ingredient, pass the full list from `get_recipe` with that entry changed. `collectionIds` replaces the recipe\'s collections; to add or remove a single one use `add_recipe_to_collection` / `remove_recipe_from_collection`. `imageUrl` / `imageBase64` replace the cover image, `imageUrl: null` removes it. Recipes of other users, also ones shared through a list, are rejected with a 400 "You\'re not allowed to change the recipe". Two or more API calls per invocation. Returns the saved `RecipeDto`, plus `warnings` when the new image could not be stored (the other changes are saved anyway). To read use `get_recipe`, to delete `delete_recipe`.',
     {
       recipeId: z
@@ -1695,8 +1880,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'import_recipe_from_url',
+    addOpen('Import recipe from a web page or post'),
     `Import the recipe(s) of a web page or a TikTok, Instagram or YouTube post the same way the Pantrist app does (origin \`web_import\` / \`social_import\`, author and platform recorded from the post). The server reads the page or post: caption, video narration and the post's images. One post can hold several recipes ("5 buckwheat recipes"), so \`recipes\` is an array. Use \`dryRun: true\` first to review drafts against \`sources\` (raw caption, and transcript / image texts when available) for anything missing or invented, then call again with the same arguments and \`dryRun: false\` to save the reviewed draft(s). Saving stores each recipe with its cover image and files it into \`collectionIds\`. Check \`find_recipes_by_link\` beforehand to skip posts already imported. For a carousel whose recipe sits only on the slides, this already reads the slides; use \`import_recipe_from_images\` when you only have the image URLs. Returns \`{ recipes, sources, warnings }\`: drafts without uuid on a dry run, saved \`RecipeDto\`s otherwise. A source with no recipe returns \`recipes: []\` and a \`no_recipe_found\` warning. Errors start with a code: \`unsupported_url\`, \`fetch_failed\`, \`rate_limited\` (with \`retryAfter\`), \`ai_quota_exhausted\`, \`account_required\`. Takes 10–60 s per call. ${importRateLimit}`,
     {
       url: z.string().url().describe('Recipe page, TikTok, Instagram or YouTube URL.'),
@@ -1717,8 +1903,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'import_recipe_from_images',
+    addOpen('Import recipe from images'),
     `Import the recipe(s) shown on images, e.g. the slides of a carousel post whose recipe only appears on the pictures, or photos of a cookbook page. The server fetches the images itself (http(s) only, max 10 MB each), reads them in order, and groups them by recipe: pages of one recipe become one result, distinct recipes distinct results. Up to 10 images per call. \`caption\` adds the post's text as context. Same flow as \`import_recipe_from_url\`: \`dryRun: true\` returns drafts and \`sources\` (with the text read from each image when available), \`dryRun: false\` saves them, each with the image at \`coverImageIndex\` as cover and \`link\` as its source link. Returns \`{ recipes, sources, warnings }\`; errors start with \`fetch_failed\` (an image could not be loaded), \`rate_limited\` (with \`retryAfter\`), \`ai_quota_exhausted\` or \`account_required\`. An image that cannot be loaded, or a URL without readable content, gives the AI use back. ${importRateLimit}`,
     {
       imageUrls: z
@@ -1782,8 +1969,9 @@ export function registerTools(server: McpServer): void {
   );
 
   // --- recipe collections --------------------------------------------------
-  server.tool(
+  tool(
     'list_recipe_collections',
+    read('List recipe collections'),
     'List the recipe collections the user can file recipes into: their own plus the ones members of their lists share. Read-only. Returns `[{ uuid, name, shareInList, recipeCount }]`; pass a `uuid` in `collectionIds` of `create_recipe` / `update_recipe` or as `collectionId` of `add_recipe_to_collection`. Collections belong to the user, not to a list. Create a new one with `create_recipe_collection`.',
     {
       searchText: z
@@ -1809,8 +1997,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'list_recipes_in_collection',
+    read('List recipes in a collection'),
     'List the recipes in one recipe collection. Read-only and paginated. Returns an array of up to 10 `{ uuid, name, link, originalUrl }` per page (a page with fewer than 10 is the last) — just enough to compare a collection against another source; read a recipe in full with `get_recipe`.',
     {
       collectionId: z.string().describe('Collection uuid from `list_recipe_collections`.'),
@@ -1838,8 +2027,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'create_recipe_collection',
+    add('Create recipe collection'),
     'Create a new, empty recipe collection for the user. Always creates a new one — check `list_recipe_collections` first so you do not create a second collection with the same name. Returns `{ uuid, name, shareInList }`; file recipes into it with `add_recipe_to_collection` or `collectionIds` of `create_recipe`.',
     {
       name: z.string().min(1).describe('Collection name, e.g. "Schnelle Abendessen".'),
@@ -1862,8 +2052,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'add_recipe_to_collection',
+    add('Add recipe to collection'),
     'File a recipe into one recipe collection, keeping its other collections. Adding it to a collection it is already in changes nothing. Works for any recipe the user can see, not only their own. Fails when `collectionId` is not one of `list_recipe_collections`. Returns the names of the recipe\'s collections afterwards. To take it out again use `remove_recipe_from_collection`.',
     {
       recipeId: z.string().describe('Recipe uuid.'),
@@ -1888,8 +2079,9 @@ export function registerTools(server: McpServer): void {
     },
   );
 
-  server.tool(
+  tool(
     'remove_recipe_from_collection',
+    change('Remove recipe from collection'),
     'Take a recipe out of one recipe collection, keeping its other collections. The recipe itself stays; to delete it use `delete_recipe`. Removing it from a collection it is not in changes nothing. Returns the names of the recipe\'s collections afterwards.',
     {
       recipeId: z.string().describe('Recipe uuid.'),
@@ -1909,8 +2101,9 @@ export function registerTools(server: McpServer): void {
   );
 
   // --- week plan -----------------------------------------------------------
-  server.tool(
+  tool(
     'get_week_plan',
+    read('Get week plan'),
     'List meal-plan entries between two dates (inclusive). Read-only. Returns an array of day objects — `[{ date, list: [{ type: "recipe" | "manual", uuid?, name? }, …] }, …]` — one per day that has any entries. Days with no plan are omitted from the response (so an empty array means nothing is planned in the range, not that the range is invalid). To set or clear a single day use `update_week_plan_day`.',
     {
       from: z
@@ -1933,8 +2126,9 @@ export function registerTools(server: McpServer): void {
       ),
   );
 
-  server.tool(
+  tool(
     'update_week_plan_day',
+    change('Replace week plan day'),
     'Replace the meal-plan entries for one day, identified by date. `list` is a full replacement — the day\'s previous entries are discarded. Pass an empty array to clear the day entirely. Returns the new `{ date, list }`. To read a date range use `get_week_plan`; to read a single recipe referenced in the plan use `get_recipe`.',
     {
       date: z

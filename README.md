@@ -90,13 +90,28 @@ If all three succeed but the connector flow still fails, the API's
 `OAUTH_AUTHORIZE_URL` probably isn't set to a browser-facing consent page —
 see the warning in [the OAuth dependency note](#how-the-oauth-handshake-flows).
 
+### Example prompts
+
+- *"What's on my shopping list? Add milk and eggs."*
+- *"Which food in my pantry expires this week, and what can I cook with it?"*
+- *"Plan dinners for Monday to Friday from our own recipes and put them in the week plan."*
+- *"Import this recipe and show me the draft first: <link>"*
+
+### Data and access
+
+The server stores nothing about you: it forwards each call with your access token
+to the Pantrist API and keeps no conversation. Drafts of a recipe import stay in
+memory for up to 30 minutes, so that saving one does not read the page again.
+See the [privacy policy](https://www.pantrist.com/en-US/privacy). To disconnect,
+remove the connector in your AI client. Questions: [pantrist.com](https://www.pantrist.com/en-US/mcp).
+
 ## Quick start (stdio — fastest path)
 
 You can validate the whole tool set in a couple of minutes without touching
 OAuth, using an API key you generate in the Pantrist web app.
 
 ```bash
-git clone https://github.com/NLueg/pantrist-mcp.git
+git clone https://github.com/Pantrist-dev/pantrist-mcp.git
 cd pantrist-mcp
 npm install
 npm run build
@@ -159,7 +174,7 @@ Claude ──GET  /.well-known/oauth-protected-resource ──▶ MCP server
         ◀── { authorization_servers: ["https://api.pantrist.app"] }
 Claude ──GET  /.well-known/oauth-authorization-server ─▶ pantrist-api   (RFC 8414)
 Claude ──POST /access-token/register ─────────────────▶ pantrist-api   (RFC 7591 DCR)
-Claude ──(browser) authorization_endpoint ────────────▶ consent page   (see below)
+Claude ──(browser) authorization_endpoint ────────────▶ consent page
 Claude ──POST /access-token/token (code + PKCE) ──────▶ pantrist-api   → access_token
 Claude ──POST /mcp (Bearer access_token) ─────────────▶ MCP server ──▶ REST API
 ```
@@ -168,12 +183,9 @@ The MCP server is the **Resource Server**; the **Authorization Server** is the
 Pantrist API. The token Claude receives is the API Bearer, so this server just
 forwards it.
 
-> **⚠️ Dependency — the consent page.** The API's `authorization_endpoint` must
-> be a browser-navigable login/consent page (the API's `/access-token/authorize`
-> is a guarded JSON endpoint and can't be navigated to directly). Host one on
-> the app (e.g. `https://pantrist.app/oauth/authorize`) and set the API's
-> `OAUTH_AUTHORIZE_URL` env to point at it. Until that page exists, use the
-> stdio path above with a manually-supplied token.
+> **The consent page.** `authorization_endpoint` is `https://www.pantrist.com/login`
+> (the API's `OAUTH_AUTHORIZE_URL`). A self-hosted API needs a browser page of its
+> own there, see [docs/AUTHENTICATION.md](./docs/AUTHENTICATION.md).
 
 ## Tools
 

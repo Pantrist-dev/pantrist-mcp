@@ -12,6 +12,7 @@
 | `MCP_PUBLIC_URL` | http | `http://localhost:$PORT` | Public URL the server is reachable at; advertised in resource metadata. Set to the exact base clients connect to. |
 | `MCP_ALLOWED_HOSTS` | http | — | Comma-separated Host allow-list. Enables DNS-rebinding protection when set. |
 | `MCP_ALLOWED_ORIGINS` | http | — | Comma-separated Origin allow-list. Enables DNS-rebinding protection when set. |
+| `OPENAI_APPS_CHALLENGE` | http | — | Token of the ChatGPT plugin directory, served at `/.well-known/openai-apps-challenge` to prove the host is ours. Unset: 404. |
 | `MCP_BODY_LIMIT` | http | `4mb` | JSON-body size limit for `POST /mcp`. The Express default (`100kb`) is too small for typical tool payloads. |
 
 ### API-side vars (set on the Pantrist API, not the MCP server)
@@ -76,7 +77,7 @@ node dist/http.js
 Endpoints:
 
 - `POST /mcp` — the MCP Streamable HTTP endpoint (requires `Authorization: Bearer`).
-- `GET /.well-known/oauth-protected-resource` — RFC 9728 metadata.
+- `GET /.well-known/oauth-protected-resource/mcp` (and the same without `/mcp`) — RFC 9728 metadata.
 - `GET /healthz` — liveness/readiness probe (`{ "status": "ok" }`).
 
 Add it in Claude as a **Custom Connector** with URL `https://mcp.pantrist.app/mcp`.
