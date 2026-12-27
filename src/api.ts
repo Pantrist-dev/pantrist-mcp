@@ -79,6 +79,24 @@ export function tokenFingerprint(): string {
   return createHash('sha256').update(bearer()).digest('hex');
 }
 
+/**
+ * Whether the token is a JWT whose `exp` has passed. Read without checking
+ * the signature: the API does that on every call, this only spares it a call
+ * that can not succeed. Anything else (an API key) is left to the API.
+ */
+export function isExpiredToken(token: string, now = Date.now()): boolean {
+  const payload = token.split('.')[1];
+  if (!payload) return false;
+  try {
+    const { exp } = JSON.parse(
+      Buffer.from(payload, 'base64url').toString('utf8'),
+    ) as { exp?: unknown };
+    return typeof exp === 'number' && exp * 1000 <= now;
+  } catch {
+    return false;
+  }
+}
+
 function bearer(): string {
   const token = currentToken();
   if (!token) {

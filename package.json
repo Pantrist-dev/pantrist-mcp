@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test src/server.test.ts",
+    "test": "node --import tsx --test src/server.test.ts src/http.test.ts",
     "generate:client": "openapi-typescript openapi/pantrist-openapi.json -o src/generated/pantrist-api.ts",
     "dev:stdio": "tsx src/stdio.ts",
     "dev:http": "tsx src/http.ts",

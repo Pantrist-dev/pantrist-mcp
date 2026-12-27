@@ -3,41 +3,22 @@
 An honest list of things to weigh before relying on this server in production.
 Ordered roughly by impact.
 
-## Not yet validated against live data 🔴
+## Revoked tokens 🟠
 
-The tool wiring is verified (unit tests issue real HTTP to a local echo server,
-asserting method/path/body/Bearer), **but no tool has been run against the live
-Pantrist API with a real token.** Before trusting it end-to-end, run each tool
-once against `https://api.pantrist.app` and confirm:
+An **expired** OAuth token is answered with `401` and `error="invalid_token"`
+before anything runs, so the client refreshes it by itself. A token that was
+**revoked** while still valid is only noticed by the API: the tool then answers
+a "401" error, and the user has to reconnect. In stateless Streamable HTTP the
+response status is already committed by the time a tool runs.
 
-- response shapes match what the model is told (`ArticleDto` fields),
-- `lastModified` is actually populated on items (it's written only when
-  provided — see the n8n/trigger discussion),
-- `check_shopping_item` returns something sensible across list settings
-  (delete / move-to-pantry / move-to-cart).
+## Large pantries 🟡
 
-The token-type question that used to sit in this list is settled: every tool,
-recipe tools included, works with all three token types — see
-[AUTHENTICATION.md](./AUTHENTICATION.md#token-types).
-
-## Expired-token handling 🟠
-
-When an upstream call returns **401** (e.g. the ~1h OAuth token expired), the
-tool surfaces a generic error string rather than re-issuing the MCP `401 +
-WWW-Authenticate` challenge. In stateless Streamable HTTP the response status is
-already committed by the time the tool runs, so converting a mid-stream upstream
-401 into a transport-level re-auth challenge isn't straightforward. Practical
-impact: the model sees a "401" tool error and the user may need to reconnect
-instead of the client silently refreshing. A future improvement is a pre-flight
-token check, or surfacing a structured auth-required error the client
-recognises.
-
-## Large responses (token cost) 🟠
-
-`list_shopping_items` / `list_pantry_items` pass the **entire** `ArticleDto`
-array through (~20+ fields per item). For a large pantry this is a lot of tokens
-and can crowd the model's context. Options if it bites: project to essential
-fields, paginate, or expose the list as an MCP **resource** instead of a tool.
+`list_shopping_items` and `list_pantry_items` leave out empty fields and what
+rarely answers a question (pictures, nutrition values, prices per market,
+shelf-life and automation settings), which cuts a typical item to less than a
+third. They answer 200 items per page and say when there are more. `search`
+narrows by name or brand, `includeDetails` brings the left-out fields back. The
+filtering happens here, the API still sends the whole list.
 
 ## Import and image routes are typed by hand 🟡
 
@@ -77,13 +58,6 @@ The HTTP transport runs stateless (no sessions), so `GET /mcp` (SSE) and
 notifications/progress to the client. This is a deliberate trade for horizontal
 scalability and is fine for a request/response tool wrapper.
 
-## Remote OAuth needs the consent page 🟡
-
-The full remote OAuth flow can't complete until a browser-facing consent page
-exists and `OAUTH_AUTHORIZE_URL` points at it. See
-[AUTHENTICATION.md](./AUTHENTICATION.md#-dependency-the-browser-consent-page).
-The stdio path (supplied token) works today regardless.
-
 ## No resources or prompts yet 🟢
 
 Only tools are exposed. Static reference data (units, categories, supermarkets)
@@ -92,8 +66,6 @@ was sketched in the original design — both are future work.
 
 ## Misc
 
-- **`server.tool(...)`** is the older SDK registration API (still supported in
-  1.29). `registerTool` is the newer form if a refactor is ever wanted.
 - **No CORS** is configured; only relevant for browser-based MCP clients
   (Claude's connector is server-side).
 - The server forwards any valid Pantrist token without its own rate limiting;

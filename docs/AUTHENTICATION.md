@@ -15,6 +15,13 @@ via OAuth (HTTP).
 Because the AS and the data API are the same service, the access token the
 client receives **is** the API Bearer — so this server just passes it through.
 
+## Protected resource metadata
+
+`resource` is the URL people enter in their client, `https://mcp.pantrist.app/mcp`
+with its path: Claude compares the two and refuses another value. The document is
+served at `/.well-known/oauth-protected-resource/mcp` (RFC 9728 for a resource
+with a path) and at the root path.
+
 ## Token types
 
 All three token types work with every tool.
@@ -57,20 +64,18 @@ Claude ──GET /.well-known/oauth-protected-resource ─▶ MCP server
         ◀── { resource, authorization_servers: ["https://api.pantrist.app"] }
 Claude ──GET …/.well-known/oauth-authorization-server ─▶ pantrist-api   (RFC 8414)
 Claude ──POST /access-token/register ──────────────────▶ pantrist-api   (RFC 7591 DCR)
-Claude ──(browser) authorization_endpoint ─────────────▶ consent page   (⚠️ see below)
+Claude ──(browser) authorization_endpoint ─────────────▶ consent page
 Claude ──POST /access-token/token (code + PKCE) ───────▶ pantrist-api   → access_token
 Claude ──POST /mcp (Bearer access_token) ──────────────▶ MCP server ──▶ REST API
 ```
 
-### ⚠️ Dependency: the browser consent page
+### The browser consent page
 
-`authorization_endpoint` must be a **browser-navigable** login/consent page. The
-API's own `/access-token/authorize` is a guarded JSON endpoint (it expects a
-Firebase session and returns `{ redirectUrl }`), so it **cannot** be the target
-of a top-level browser navigation by an OAuth client. Host a consent page on the
-app (e.g. `https://pantrist.app/oauth/authorize`) and set the API's
-`OAUTH_AUTHORIZE_URL` to point at it. **Until that page exists, the remote OAuth
-flow cannot complete** — use the stdio transport with a supplied token instead.
+`authorization_endpoint` is a **browser-navigable** login and consent page,
+`https://www.pantrist.com/login`, set by the API's `OAUTH_AUTHORIZE_URL`. It
+names the client and the host its access goes to before anybody allows it. The
+API's own `/access-token/authorize` is a guarded JSON endpoint and cannot be the
+target of a browser navigation, so a self-hosted API needs such a page too.
 
 ### Security policy enforced on dynamic (RFC 7591) clients
 
@@ -105,8 +110,9 @@ In HTTP mode the server is multi-tenant. Two safeguards keep users separate:
 
 ## Token expiry
 
-OAuth access tokens last ~1 hour. When one expires the upstream REST call
-returns 401 and the tool surfaces an error. The client is expected to refresh
-via the token endpoint (`grant_type=refresh_token`). See
-[LIMITATIONS.md](./LIMITATIONS.md#expired-token-handling) for the current rough
-edge here.
+OAuth access tokens last ~1 hour. An expired one is answered with `401` and
+`WWW-Authenticate: Bearer error="invalid_token"`, and the client refreshes it at
+the token endpoint (`grant_type=refresh_token`). The `exp` is read without
+checking the signature; whether a token is genuine is for the API to decide on
+every call. For revoked tokens see
+[LIMITATIONS.md](./LIMITATIONS.md#revoked-tokens-).
