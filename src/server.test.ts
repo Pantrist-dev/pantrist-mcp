@@ -1294,3 +1294,14 @@ test('list_lists keeps the diet and allergens of the household to itself', async
   assert.match(answer, /enablePantry/);
   assert.doesNotMatch(answer, /dietaryPreferences|Nuts/);
 });
+
+test('descriptions say what a tool does, not which tool to call', () => {
+  const tools = (
+    toolServer as unknown as { _registeredTools: Record<string, { description: string }> }
+  )._registeredTools;
+  // The directories refuse instructions to the model about other tools; naming where an id comes from is fine.
+  const instruction = /\b(use|call|check|prefer|preview with|confirm \w+ via) `[a-z]+_[a-z_]+`/i;
+  for (const [name, { description }] of Object.entries(tools)) {
+    assert.doesNotMatch(description, instruction, name);
+  }
+});
