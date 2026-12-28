@@ -64,6 +64,16 @@ let parseResult: unknown = {};
 /** Canned answers for the routes the tool tests read from. */
 function respond(method?: string, url?: string, body?: string): unknown {
   if (method === 'POST' && url === '/parse-recipe/collection') return parseResult;
+  if (method === 'GET' && url === '/list') {
+    return [
+      {
+        id: 'L1',
+        name: 'Home',
+        users: [{ userUid: 'U1', role: 'Owner' }],
+        settings: { name: 'Home', enablePantry: true, dietaryPreferences: { allergens: ['Nuts'] } },
+      },
+    ];
+  }
   if (method === 'POST' && url?.startsWith('/files/recipe-image')) {
     const recipeUuid = new URL(url, 'http://x').searchParams.get('recipeUuid');
     return {
@@ -1276,4 +1286,11 @@ test('list_pantry_items pages a long pantry and says so', async () => {
   assert.deepEqual([last.items.length, last.items[0].uuid], [50, 'i400']);
   assert.equal(last.note, 'Items 401 to 450 of 450.');
   assert.match((await page(4)).note, /Page 4 is empty, there are 450 items/);
+});
+
+test('list_lists keeps the diet and allergens of the household to itself', async () => {
+  const answer = JSON.stringify(await callTool('list_lists', {}));
+  assert.match(answer, /L1/);
+  assert.match(answer, /enablePantry/);
+  assert.doesNotMatch(answer, /dietaryPreferences|Nuts/);
 });

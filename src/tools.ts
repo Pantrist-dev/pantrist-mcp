@@ -1134,9 +1134,16 @@ export function registerTools(server: McpServer): void {
   tool(
     'list_lists',
     read('List shopping lists and pantries'),
-    'List the shopping lists / pantries the authenticated user can access. Read-only. Returns an array of list objects each with `uuid`, `name`, and the user\'s role on that list — use a returned `uuid` as the `listId` argument for every other tool here.',
+    'List the shopping lists / pantries the authenticated user can access. Read-only. Returns an array of list objects each with `id`, `name`, `currentList`, item counts and `users` (uid and role of each member) — use a returned `id` as the `listId` argument for every other tool here.',
     {},
-    async () => text(unwrap(await client().GET('/list'))),
+    async () =>
+      text(
+        unwrap(await client().GET('/list'))?.map((list) => {
+          // Diet and allergens of the household are close to health data, and no tool needs them.
+          const { dietaryPreferences: _, ...settings } = list.settings ?? {};
+          return { ...list, settings };
+        }),
+      ),
   );
 
   tool(
@@ -1816,7 +1823,7 @@ export function registerTools(server: McpServer): void {
   tool(
     'create_recipe',
     addOpen('Create recipe'),
-    'Create a new recipe owned by the signed-in user and optionally file it into recipe collections. Always creates a new recipe, even when one with the same name exists — call `search_recipes` with `ownOnly: true` (or `find_recipes_by_link` for an imported post) first if the recipe might already be there, and change an existing one with `update_recipe` instead. To import a post or web page, prefer `import_recipe_from_url`, which records the author and platform. Ingredient names are resolved against the shared ingredient catalog (for matching with the pantry); this creates no articles in the shopping or pantry catalog. Recipes belong to the user, not to a list, so there is no `listId`. Returns the saved `RecipeDto`, the same shape as `get_recipe`; its `uuid` is the `recipeId` for follow-up calls. When the image could not be stored, the answer also carries `warnings`.',
+    'Create a new recipe owned by the signed-in user and optionally file it into recipe collections. Always creates a new recipe, even when one with the same name exists — call `search_recipes` with `scope: "own"` (or `find_recipes_by_link` for an imported post) first if the recipe might already be there, and change an existing one with `update_recipe` instead. To import a post or web page, prefer `import_recipe_from_url`, which records the author and platform. Ingredient names are resolved against the shared ingredient catalog (for matching with the pantry); this creates no articles in the shopping or pantry catalog. Recipes belong to the user, not to a list, so there is no `listId`. Returns the saved `RecipeDto`, the same shape as `get_recipe`; its `uuid` is the `recipeId` for follow-up calls. When the image could not be stored, the answer also carries `warnings`.',
     {
       ...recipeFieldArgs,
       ...recipeImageArgs,
